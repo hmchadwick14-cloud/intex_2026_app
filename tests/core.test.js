@@ -1,0 +1,82 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import { testDatabase, entry } from './database.js';
+import { syncEntry, uploadPhoto, completeEntry } from '../server/entries.js';
+import { validateEntry, mergeVersions } from '../shared/validation.js';
+import { verifyMfa } from '../server/auth.js';
+import { generateSecret, generate } from 'otplib';
+test('submission validation rejects missing location, invalid dates, unsafe metrics and missing consent', () => {
+  assert.deepEqual(validateEntry(entry()), []);
+  for (const change of [{ latitude: null }, { date: '2026-02-30' }, { metrics: { 'people served': -1 } }, { type: 'story' }, { photos: [{ id: crypto.randomUUID() }] }]) assert.ok(validateEntry(entry(change)).length);
+});
+test('merging chooses metrics without adding and keeps photo consent together', () => {
+  const mine = entry(), theirs = entry({ metrics: { 'people served': 12 }, photos: [{ id: 'other', consents: ['attached'] }] });
+  const merged = mergeVersions(mine, theirs, { metrics: 'theirs', photos: 'both' });
+  assert.equal(merged.metrics['people served'], 12); assert.deepEqual(merged.photos[0].consents, ['attached']);
+});
+test('PostgreSQL migration, retries, conflicts, permissions, photo completion and review locks', async t => {
+  const fixture = await testDatabase(); t.after(fixture.close); const db = fixture.db;
+  const send = (e, user = 1, extra = {}) => syncEntry(db, user, { operationId: crypto.randomUUID(), entry: e, ...extra });
+  const e = entry(); const operation = { operationId: crypto.randomUUID(), entry: e };
+  const first = await syncEntry(db, 1, operation);
+  assert.equal(first.accepted, true); assert.deepEqual(await syncEntry(db, 1, operation), first);
+  assert.equal(Number((await db('field_entry').count('* as n').first()).n), 1);
+  await assert.rejects(syncEntry(db, 1, { ...operation, entry: { ...e, note: 'changed' } }), /reused/);
+  await assert.rejects(send({ ...e, baseVersion: 1 }, 2), /cannot edit/);
+  const edit = await send({ ...e, baseVersion: 1, note: 'First change' });
+  const conflict = await send({ ...e, baseVersion: 1, note: 'Offline change' });
+  assert.equal(conflict.conflict.theirs.note, 'First change'); assert.equal(conflict.conflict.mine.note, 'Offline change');
+  const newer = await send({ ...e, baseVersion: edit.version, note: 'Newer change' });
+  const stale = await send({ ...e, baseVersion: edit.version, note: 'Resolved' }, 1, { resolutionId: conflict.conflict.id });
+  assert.ok(stale.conflict); assert.equal(stale.conflict.theirs.version, newer.version);
+  const resolved = await send({ ...e, baseVersion: newer.version, note: 'Final combined' }, 1, { resolutionId: stale.conflict.id });
+  assert.equal(resolved.accepted, true); assert.equal((await db('field_entry').where('entryid', first.serverId).first()).note, 'Final combined');
+  assert.ok((await db('field_entry_revision')).length >= 3);
+  await db('field_entry').where('entryid', first.serverId).update({ reviewstatus: 'approved' });
+  await assert.rejects(send({ ...e, baseVersion: resolved.version }), /Approved/);
+  const b = await send(entry({ subjectKind: 'business', subjectId: 1, type: 'business metrics', metrics: { employees: 2, hours: 12, 'monthly revenue': 50 } }));
+  assert.equal((await db('field_entry').where('entryid', b.serverId).first()).business_id, 1);
+  const photos = [];
+  for (let i = 0; i < 10; i++) {
+    const p = { id: crypto.randomUUID(), alt: 'Test image', noPeople: true, consents: [] };
+    const e = entry({ photos: [p] }); const body = { operationId: crypto.randomUUID(), entry: e };
+    const result = await syncEntry(db, 1, body);
+    await assert.rejects(completeEntry(db, 1, result.serverId, result.version), /photos/);
+    await uploadPhoto(db, 1, result.serverId, p, Buffer.from(`synthetic-${i}`));
+    await uploadPhoto(db, 1, result.serverId, p, Buffer.from(`synthetic-${i}`));
+    assert.deepEqual(await syncEntry(db, 1, body), result);
+    const complete = await completeEntry(db, 1, result.serverId, result.version);
+    assert.equal(complete.received, true); photos.push(result.serverId);
+  }
+  assert.equal((await db('field_entry_photo')).length, 10);
+  assert.equal((await db('field_entry').whereIn('entryid', photos).where({ upload_complete: true, reviewstatus: 'pending', is_public: false })).length, 10);
+  const consent = { person: 'Synthetic child', giver: 'Synthetic guardian', obtained: true, at: new Date().toISOString(), child: true, guardian: true, publication: false, withdrawn: false };
+  assert.ok(validateEntry(entry({ type: 'story', storyConsents: [{ ...consent, guardian: false }] })).length);
+  const story = await send(entry({ type: 'story', storyConsents: [consent] }));
+  await db('field_entry').where('entryid', story.serverId).update({ reviewstatus: 'approved' });
+  await assert.rejects(db('field_entry').where('entryid', story.serverId).update({ is_public: true }), /consent/);
+  await db('field_entry_story_consent').where('entryid', story.serverId).update({ publication_allowed: true });
+  await db('field_entry').where('entryid', story.serverId).update({ is_public: true });
+  const incomplete = await send(entry({ photos: [{ id: crypto.randomUUID(), alt: 'Test', noPeople: true, consents: [] }] }));
+  await assert.rejects(db('field_entry').where('entryid', incomplete.serverId).update({ reviewstatus: 'approved' }), /uploads/);
+  // Reassignment is the verified schema's way for a second worker to edit one assignment.
+  const assigned = entry({ taskId: 1 }); const assignedFirst = await send(assigned);
+  await db('task').where('taskid', 1).update({ taskworkerid: 2 });
+  const second = await send({ ...assigned, baseVersion: 0, note: 'Second worker offline' }, 2);
+  assert.ok(second.conflict);
+  await assert.rejects(send({ ...assigned, baseVersion: assignedFirst.version }, 1), /not assigned/);
+});
+test('existing encrypted MFA factors require a valid code and reject replay', async t => {
+  const fixture = await testDatabase(); t.after(fixture.close);
+  const secret = generateSecret(), key = crypto.randomBytes(32), iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv); cipher.setAAD(Buffer.from('1'));
+  const bytes = Buffer.concat([cipher.update(secret, 'utf8'), cipher.final()]);
+  const encrypted = [iv, cipher.getAuthTag(), bytes].map(b => b.toString('base64')).join('.');
+  await fixture.db('staff_mfa_factor').insert({ staff_user_id: 1, encrypted_totp_secret: encrypted, verified_at: new Date() });
+  const account = { accountid: 1, mfa_enabled: true };
+  assert.equal(await fixture.db.transaction(trx => verifyMfa(trx, account, '', key.toString('base64'))), false);
+  const token = await generate({ secret });
+  assert.equal(await fixture.db.transaction(trx => verifyMfa(trx, account, token, key.toString('base64'))), true);
+  assert.equal(await fixture.db.transaction(trx => verifyMfa(trx, account, token, key.toString('base64'))), false);
+});
