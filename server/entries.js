@@ -22,7 +22,7 @@ export async function subjectAllowed(trx, user, e) {
     subject = await trx('project as p').join('field_project as f', 'f.project_id', 'p.project_id').where('p.project_id', e.subjectId).select('p.*').first();
     const assignment = await trx('task').where({ field_project_id: e.subjectId, taskworkerid: user }).first();
     const contact = await trx('project_contact').where({ project_id: e.subjectId, account_id: user, relationship_type: 'field worker' }).first();
-    if (!assignment && !contact) fail(403, 'Project access has changed. Contact your coordinator.');
+    if (subject?.publication_status !== 'published' && !assignment && !contact) fail(403, 'Project access has changed. Contact your coordinator.');
   } else {
     subject = await trx('business').where('business_id', e.subjectId).first();
     if (!await trx('business_contact').where({ business_id: e.subjectId, account_id: user, relationship_type: 'field worker' }).first()) fail(403, 'Business access has changed. Contact your coordinator.');

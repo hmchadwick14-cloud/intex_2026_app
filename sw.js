@@ -1,4 +1,4 @@
-const CACHE = 'srca-shell-v2.0.2';
+const CACHE = 'srca-shell-v2.0.3';
 const FILES = ['index.html', 'assets/app.css', 'assets/logo.svg', 'assets/icon-192.png', 'assets/icon-512.png', 'icon.svg', 'manifest.json', 'privacy.html', 'client/app.js', 'client/storage.js', 'client/sync.js', 'client/photos.js', 'shared/validation.js'];
 const urls = FILES.map(file => new URL(file, self.registration.scope).href);
 self.addEventListener('install', event => event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(urls))));

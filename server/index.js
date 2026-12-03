@@ -75,13 +75,37 @@ export function createApp({ db, store } = {}) {
     api.get('/me', (req, res) => res.json({ user: { id: req.worker, name: req.workerName }, csrf: req.session.csrf }));
     api.get('/reference', async (req, res) => {
       const projects = await db('project as p').join('field_project as f', 'f.project_id', 'p.project_id').where(function () {
-        this.whereExists(db('task').select(db.raw('1')).whereRaw('task.field_project_id = p.project_id').where('taskworkerid', req.worker))
+        this.where('p.publication_status', 'published')
+          .orWhereExists(db('task').select(db.raw('1')).whereRaw('task.field_project_id = p.project_id').where('taskworkerid', req.worker))
           .orWhereExists(db('project_contact').select(db.raw('1')).whereRaw('project_contact.project_id = p.project_id').where({ account_id: req.worker, relationship_type: 'field worker' }));
-      }).select('p.project_id as id', 'p.name', 'p.pillar_id as pillarId').orderBy('p.project_id').limit(501);
+      }).select('p.project_id as id', 'p.name', 'p.pillar_id as pillarId')
+        .select(db.raw(`(
+          EXISTS (SELECT 1 FROM task t WHERE t.field_project_id = p.project_id AND t.taskworkerid = ?)
+          OR EXISTS (SELECT 1 FROM project_contact pc WHERE pc.project_id = p.project_id AND pc.account_id = ? AND pc.relationship_type = ?)
+        ) AS "assignedToYou"`, [req.worker, req.worker, 'field worker']))
+        .orderBy('p.project_id').limit(501);
       const businesses = await db('business as b').join('business_contact as c', 'c.business_id', 'b.business_id').where({ 'c.account_id': req.worker, 'c.relationship_type': 'field worker' }).select('b.business_id as id', 'b.name', 'b.pillar_id as pillarId').limit(501);
       if (projects.length > 500 || businesses.length > 500) throw new HttpError(413, 'Too many assignments for this device. Ask your coordinator to narrow your assigned area.');
-      const pillars = await db('pillar').whereIn('pillarid', [...new Set([...projects, ...businesses].map(x => x.pillarId))]).select('pillarid as id', 'pillarname as name');
+      const pillars = await db('pillar').select('pillarid as id', 'pillarname as name').orderBy('pillarid');
       res.json({ projects, businesses, pillars });
+    });
+    api.post('/projects', async (req, res) => {
+      const name = typeof req.body.name === 'string' ? req.body.name.trim() : '';
+      const description = typeof req.body.description === 'string' ? req.body.description.trim() : '';
+      const pillarId = Number(req.body.pillarId);
+      if (!name || name.length > 255 || !description || description.length > 10000 || !positiveId(pillarId)) {
+        throw new HttpError(400, 'Enter a project name, description, and valid pillar.');
+      }
+      const project = await db.transaction(async trx => {
+        const pillar = await trx('pillar').where('pillarid', pillarId).first();
+        if (!pillar) throw new HttpError(400, 'Choose an existing pillar.');
+        const [created] = await trx('project').insert({ pillar_id: pillarId, name, description, publication_status: 'published', project_type: 'field' }).returning(['project_id', 'pillar_id', 'name']);
+        await trx('field_project').insert({ project_id: created.project_id });
+        await trx('project_contact').insert({ project_id: created.project_id, account_id: req.worker, relationship_type: 'field worker' });
+        await trx('audit_log').insert({ actor_user_id: req.worker, action_name: 'field.project.create', table_name: 'project', record_key: String(created.project_id) });
+        return { id: created.project_id, pillarId: created.pillar_id, name: created.name };
+      });
+      res.status(201).json({ project });
     });
     api.get('/reports', async (req, res) => {
       const after = Number(req.query.after || 0);
